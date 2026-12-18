@@ -4,8 +4,6 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - run: unzip -q SUPER-FPS-BOOST-0.4.0-source.zip
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -13,10 +11,1314 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.11.1'
-      - run: gradle --no-daemon clean build
-        working-directory: SUPER-FPS-BOOST-0.4.0-source
-      - uses: actions/upload-artifact@v4
+      - name: Write sources
+        run: |
+          mkdir -p proj && cd proj
+          mkdir -p $(dirname build.gradle)
+          cat > build.gradle <<'SFB_EOF_0'
+          plugins {
+              id 'fabric-loom' version '1.9.2'
+          }
+
+          version = project.mod_version
+          group = project.group
+          base { archivesName = 'SUPER-FPS-BOOST' }
+
+          repositories {
+              maven { url = 'https://maven.fabricmc.net/' }
+              mavenCentral()
+          }
+
+          dependencies {
+              minecraft "com.mojang:minecraft:${project.minecraft_version}"
+              mappings "net.fabricmc:yarn:${project.yarn_mappings}:v2"
+              modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
+              modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
+          }
+
+          java {
+              toolchain { languageVersion = JavaLanguageVersion.of(21) }
+              withSourcesJar()
+          }
+
+
+          processResources {
+              inputs.property "version", project.version
+              filesMatching("fabric.mod.json") {
+                  expand "version": project.version
+              }
+          }
+          SFB_EOF_0
+          mkdir -p $(dirname gradle.properties)
+          cat > gradle.properties <<'SFB_EOF_1'
+          org.gradle.jvmargs=-Xmx2G
+          org.gradle.parallel=true
+
+          minecraft_version=1.21.4
+          yarn_mappings=1.21.4+build.8
+          loader_version=0.16.9
+          fabric_api_version=0.119.3+1.21.4
+          mod_version=0.4.0
+          group=com.superfpsboost
+          SFB_EOF_1
+          mkdir -p $(dirname settings.gradle)
+          cat > settings.gradle <<'SFB_EOF_2'
+          pluginManagement {
+              repositories {
+                  maven { url = 'https://maven.fabricmc.net/' }
+                  gradlePluginPortal()
+                  mavenCentral()
+              }
+          }
+
+          rootProject.name = 'SUPER-FPS-BOOST'
+          SFB_EOF_2
+          mkdir -p $(dirname src/main/resources/fabric.mod.json)
+          cat > src/main/resources/fabric.mod.json <<'SFB_EOF_3'
+          {
+            "schemaVersion": 1,
+            "id": "superfpsboost",
+            "version": "${version}",
+            "name": "SUPER FPS BOOST",
+            "description": "Low-power performance profile for Minecraft 1.21.4 on Zalith/Android (Helio G88 class): vanilla option tuning, Sodium config tuning and an adaptive render-distance governor.",
+            "authors": ["SUPER FPS BOOST"],
+            "license": "MIT",
+            "environment": "client",
+            "entrypoints": {
+              "client": ["com.superfpsboost.SuperFpsBoostClient"]
+            },
+            "depends": {
+              "fabricloader": ">=0.16.9",
+              "minecraft": "1.21.4",
+              "java": ">=21",
+              "fabric-api": "*"
+            },
+            "recommends": {
+              "sodium": "*"
+            }
+          }
+          SFB_EOF_3
+          mkdir -p $(dirname src/main/java/com/superfpsboost/AdaptiveGovernor.java)
+          cat > src/main/java/com/superfpsboost/AdaptiveGovernor.java <<'SFB_EOF_4'
+          package com.superfpsboost;
+
+          import com.google.gson.JsonObject;
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.world.ClientWorld;
+
+          /**
+           * Keeps the game playable on a thermally limited SoC: samples FPS once per second while in a world, lowers the
+           * render distance one chunk at a time when the average stays under "low_fps", and cautiously raises it back
+           * (never above the user's own value) when there is clear headroom.
+           */
+          final class AdaptiveGovernor {
+              private static final int WARMUP_TICKS = 15 * 20; // ignore chunk-loading spikes after joining a world
+
+              private final boolean enabled;
+              private final int minDistance;
+              private final int lowFps;
+              private final int highFps;
+              private final int lowerCooldownTicks;
+              private final int raiseCooldownTicks;
+              private final int[] window;
+
+              private ClientWorld lastWorld;
+              private int warmup;
+              private int tickInSecond;
+              private int windowFill;
+              private int cooldown;
+              private int highStreak;
+              private int ceiling = -1;
+              private int lastApplied = -1;
+
+              AdaptiveGovernor(JsonObject root) {
+                  JsonObject a = Json.object(root, "adaptive");
+                  this.enabled = Json.bool(a, "enabled", true);
+                  this.minDistance = Json.integer(a, "min_render_distance", 4, 2, 16);
+                  this.lowFps = Json.integer(a, "low_fps", 25, 5, 120);
+                  this.highFps = Math.max(this.lowFps + 10, Json.integer(a, "high_fps", 50, 10, 260));
+                  this.lowerCooldownTicks = Json.integer(a, "lower_cooldown_seconds", 20, 5, 600) * 20;
+                  this.raiseCooldownTicks = Json.integer(a, "raise_cooldown_seconds", 60, 10, 1800) * 20;
+                  this.window = new int[Json.integer(a, "sample_seconds", 5, 3, 30)];
+              }
+
+              void tick(MinecraftClient client) {
+                  if (!enabled) return;
+                  if (client.world == null) {
+                      lastWorld = null;
+                      return;
+                  }
+                  if (client.world != lastWorld) {
+                      lastWorld = client.world;
+                      warmup = WARMUP_TICKS;
+                      tickInSecond = 0;
+                      windowFill = 0;
+                      cooldown = 0;
+                      highStreak = 0;
+                      ceiling = -1;
+                      lastApplied = -1;
+                  }
+                  if (client.isPaused()) return;
+                  if (warmup > 0) {
+                      warmup--;
+                      return;
+                  }
+                  if (cooldown > 0) cooldown--;
+                  if (++tickInSecond < 20) return;
+                  tickInSecond = 0;
+
+                  window[windowFill++] = client.getCurrentFps();
+                  if (windowFill < window.length) return;
+                  windowFill = 0;
+
+                  long sum = 0;
+                  for (int v : window) sum += v;
+                  int average = (int) (sum / window.length);
+
+                  int current = client.options.getViewDistance().getValue();
+                  if (ceiling < 0 || (lastApplied >= 0 && current != lastApplied)) {
+                      ceiling = current; // first sample, or the player changed it manually: respect that value
+                  }
+                  lastApplied = current;
+
+                  if (average < lowFps) {
+                      highStreak = 0;
+                      if (cooldown == 0 && current > minDistance) {
+                          change(client, current - 1, average);
+                          cooldown = lowerCooldownTicks;
+                      }
+                  } else if (average >= highFps && current < ceiling) {
+                      if (++highStreak >= 2 && cooldown == 0) {
+                          change(client, current + 1, average);
+                          cooldown = raiseCooldownTicks;
+                          highStreak = 0;
+                      }
+                  } else {
+                      highStreak = 0;
+                  }
+              }
+
+              private void change(MinecraftClient client, int distance, int average) {
+                  try {
+                      client.options.getViewDistance().setValue(distance);
+                      lastApplied = distance;
+                      SuperFpsBoostClient.LOG.info("Adaptive render distance -> {} chunks (avg {} FPS).", distance, average);
+                  } catch (RuntimeException e) {
+                      SuperFpsBoostClient.LOG.warn("Adaptive change failed: {}", e.toString());
+                  }
+              }
+          }
+          SFB_EOF_4
+          mkdir -p $(dirname src/main/java/com/superfpsboost/ConfigManager.java)
+          cat > src/main/java/com/superfpsboost/ConfigManager.java <<'SFB_EOF_5'
+          package com.superfpsboost;
+
+          import com.google.gson.Gson;
+          import com.google.gson.GsonBuilder;
+          import com.google.gson.JsonObject;
+          import com.google.gson.JsonParser;
+
+          import java.io.IOException;
+          import java.nio.charset.StandardCharsets;
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+          import java.nio.file.StandardCopyOption;
+
+          /** Creates, migrates and loads config/superfpsboost.json. Never overwrites a file it cannot parse. */
+          final class ConfigManager {
+              static final int CURRENT_VERSION = 4;
+
+              static final String DEFAULT_CONFIG = """
+                      {
+                        "version": 4,
+                        "profile": "helio_g88",
+                        "apply_on_startup": true,
+                        "settings": {
+                          "manage_render_distance": true,
+                          "render_distance_chunks": 6,
+                          "manage_simulation_distance": true,
+                          "simulation_distance_chunks": 5,
+                          "manage_particles": true,
+                          "particles": "decreased",
+                          "disable_clouds": true,
+                          "manage_entity_distance": true,
+                          "entity_distance_percent": 75,
+                          "manage_graphics_mode": true,
+                          "graphics_mode": "fast",
+                          "manage_biome_blend": true,
+                          "biome_blend_radius": 1,
+                          "manage_entity_shadows": true,
+                          "entity_shadows": false,
+                          "manage_max_fps": true,
+                          "max_fps": 60
+                        },
+                        "adaptive": {
+                          "enabled": true,
+                          "min_render_distance": 4,
+                          "low_fps": 25,
+                          "high_fps": 50,
+                          "sample_seconds": 5,
+                          "lower_cooldown_seconds": 20,
+                          "raise_cooldown_seconds": 60
+                        },
+                        "sodium": {
+                          "tune_sodium_config": true,
+                          "chunk_builder_threads": 2,
+                          "fast_leaves": true,
+                          "fast_weather": true,
+                          "disable_no_error_context": true,
+                          "entity_culling": true,
+                          "fog_occlusion": true,
+                          "block_face_culling": true,
+                          "animate_only_visible_textures": true
+                        }
+                      }
+                      """;
+
+              private static final Gson PRETTY = new GsonBuilder().setPrettyPrinting().create();
+
+              private final Path file;
+
+              ConfigManager(Path file) {
+                  this.file = file;
+              }
+
+              /** Always returns a usable config object (defaults in memory if the file is unreadable). */
+              JsonObject loadOrCreate() {
+                  JsonObject defaults = JsonParser.parseString(DEFAULT_CONFIG).getAsJsonObject();
+                  try {
+                      Path parent = file.getParent();
+                      if (parent != null) Files.createDirectories(parent);
+                      if (Files.notExists(file)) {
+                          Files.writeString(file, DEFAULT_CONFIG, StandardCharsets.UTF_8);
+                          SuperFpsBoostClient.LOG.info("Default Helio G88 profile created: {}", file);
+                          return defaults;
+                      }
+                  } catch (IOException | RuntimeException e) {
+                      SuperFpsBoostClient.LOG.warn("Could not prepare config, using defaults: {}", e.toString());
+                      return defaults;
+                  }
+
+                  JsonObject root;
+                  try {
+                      root = JsonParser.parseString(Files.readString(file, StandardCharsets.UTF_8)).getAsJsonObject();
+                  } catch (IOException | RuntimeException e) {
+                      SuperFpsBoostClient.LOG.warn("Config is not valid JSON ({}). Using defaults in memory; "
+                              + "the file was left untouched.", e.toString());
+                      return defaults;
+                  }
+
+                  int version = Json.integer(root, "version", 1, 0, Integer.MAX_VALUE);
+                  if (version >= CURRENT_VERSION) {
+                      return root; // current or newer: preserve exactly what the user wrote
+                  }
+
+                  try {
+                      Files.copy(file, file.resolveSibling(file.getFileName() + ".bak"), StandardCopyOption.REPLACE_EXISTING);
+                      if (version < 3) {
+                          // 0.3.1 wrote a dormant template whose false manage_* flags were not real user choices.
+                          JsonObject settings = Json.object(root, "settings");
+                          for (String flag : new String[]{"manage_render_distance", "manage_simulation_distance",
+                                  "manage_particles", "disable_clouds", "manage_entity_distance"}) {
+                              settings.addProperty(flag, true);
+                          }
+                          root.add("settings", settings);
+                          root.addProperty("apply_on_startup", true);
+                      }
+                      Json.addMissing(root, defaults); // keeps every value the user already set
+                      root.addProperty("version", CURRENT_VERSION);
+                      Files.writeString(file, PRETTY.toJson(root), StandardCharsets.UTF_8);
+                      SuperFpsBoostClient.LOG.info("Config upgraded from version {} to {} (backup: .bak).", version, CURRENT_VERSION);
+                  } catch (IOException | RuntimeException e) {
+                      SuperFpsBoostClient.LOG.warn("Could not upgrade config: {}", e.toString());
+                  }
+                  return root;
+              }
+          }
+          SFB_EOF_5
+          mkdir -p $(dirname src/main/java/com/superfpsboost/Json.java)
+          cat > src/main/java/com/superfpsboost/Json.java <<'SFB_EOF_6'
+          package com.superfpsboost;
+
+          import com.google.gson.JsonElement;
+          import com.google.gson.JsonObject;
+
+          /** Tiny tolerant JSON readers: a wrong type in the config falls back to the default. */
+          final class Json {
+              private Json() {}
+
+              static JsonObject object(JsonObject parent, String key) {
+                  if (parent != null && parent.has(key) && parent.get(key).isJsonObject()) {
+                      return parent.getAsJsonObject(key);
+                  }
+                  return new JsonObject();
+              }
+
+              static boolean bool(JsonObject o, String key, boolean fallback) {
+                  try {
+                      JsonElement e = o == null ? null : o.get(key);
+                      if (e != null && e.isJsonPrimitive()) return e.getAsBoolean();
+                  } catch (RuntimeException ignored) {
+                  }
+                  return fallback;
+              }
+
+              static int integer(JsonObject o, String key, int fallback, int min, int max) {
+                  int value = fallback;
+                  try {
+                      JsonElement e = o == null ? null : o.get(key);
+                      if (e != null && e.isJsonPrimitive()) value = e.getAsInt();
+                  } catch (RuntimeException ignored) {
+                  }
+                  return Math.max(min, Math.min(max, value));
+              }
+
+              static String string(JsonObject o, String key, String fallback) {
+                  try {
+                      JsonElement e = o == null ? null : o.get(key);
+                      if (e != null && e.isJsonPrimitive()) return e.getAsString();
+                  } catch (RuntimeException ignored) {
+                  }
+                  return fallback;
+              }
+
+              /** Copies every key from {@code defaults} that {@code target} does not have yet (recursive). */
+              static void addMissing(JsonObject target, JsonObject defaults) {
+                  for (String key : defaults.keySet()) {
+                      JsonElement def = defaults.get(key);
+                      if (!target.has(key)) {
+                          target.add(key, def.deepCopy());
+                      } else if (def.isJsonObject() && target.get(key).isJsonObject()) {
+                          addMissing(target.getAsJsonObject(key), def.getAsJsonObject());
+                      }
+                  }
+              }
+          }
+          SFB_EOF_6
+          mkdir -p $(dirname src/main/java/com/superfpsboost/OptionsApplier.java)
+          cat > src/main/java/com/superfpsboost/OptionsApplier.java <<'SFB_EOF_7'
+          package com.superfpsboost;
+
+          import com.google.gson.JsonObject;
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.option.CloudRenderMode;
+          import net.minecraft.client.option.GraphicsMode;
+          import net.minecraft.particle.ParticlesMode;
+
+          import java.util.Locale;
+
+          /** Applies the vanilla client options from the profile. Each option is isolated so one failure cannot block the rest. */
+          final class OptionsApplier {
+              private OptionsApplier() {}
+
+              /** @return the render distance the profile asks for, or -1 if it is not managed. */
+              static int apply(MinecraftClient client, JsonObject root) {
+                  JsonObject s = Json.object(root, "settings");
+                  int managedRenderDistance = -1;
+
+                  if (Json.bool(s, "manage_render_distance", false)) {
+                      int v = Json.integer(s, "render_distance_chunks", 6, 2, 16);
+                      if (set("render distance", () -> client.options.getViewDistance().setValue(v))) {
+                          managedRenderDistance = v;
+                      }
+                  }
+                  if (Json.bool(s, "manage_simulation_distance", false)) {
+                      int v = Json.integer(s, "simulation_distance_chunks", 5, 5, 12);
+                      set("simulation distance", () -> client.options.getSimulationDistance().setValue(v));
+                  }
+                  if (Json.bool(s, "manage_particles", false)) {
+                      ParticlesMode mode = switch (Json.string(s, "particles", "decreased").toLowerCase(Locale.ROOT)) {
+                          case "minimal" -> ParticlesMode.MINIMAL;
+                          case "all" -> ParticlesMode.ALL;
+                          default -> ParticlesMode.DECREASED;
+                      };
+                      set("particles", () -> client.options.getParticles().setValue(mode));
+                  }
+                  if (Json.bool(s, "disable_clouds", false)) {
+                      set("clouds", () -> client.options.getCloudRenderMode().setValue(CloudRenderMode.OFF));
+                  }
+                  if (Json.bool(s, "manage_entity_distance", false)) {
+                      int percent = Json.integer(s, "entity_distance_percent", 75, 50, 100);
+     name: Build
+on: workflow_dispatch
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
         with:
-          name: SUPER-FPS-BOOST-0.4.0
-          path: SUPER-FPS-BOOST-0.4.0-source/build/libs/SUPER-FPS-BOOST-0.4.0.jar
-          if-no-files-found: error
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+      - name: Write sources
+        run: |
+          mkdir -p proj && cd proj
+          mkdir -p $(dirname build.gradle)
+          cat > build.gradle <<'SFB_EOF_0'
+          plugins {
+              id 'fabric-loom' version '1.9.2'
+          }
+
+          version = project.mod_version
+          group = project.group
+          base { archivesName = 'SUPER-FPS-BOOST' }
+
+          repositories {
+              maven { url = 'https://maven.fabricmc.net/' }
+              mavenCentral()
+          }
+
+          dependencies {
+              minecraft "com.mojang:minecraft:${project.minecraft_version}"
+              mappings "net.fabricmc:yarn:${project.yarn_mappings}:v2"
+              modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
+              modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
+          }
+
+          java {
+              toolchain { languageVersion = JavaLanguageVersion.of(21) }
+              withSourcesJar()
+          }
+
+
+          processResources {
+              inputs.property "version", project.version
+              filesMatching("fabric.mod.json") {
+                  expand "version": project.version
+              }
+          }
+          SFB_EOF_0
+          mkdir -p $(dirname gradle.properties)
+          cat > gradle.properties <<'SFB_EOF_1'
+          org.gradle.jvmargs=-Xmx2G
+          org.gradle.parallel=true
+
+          minecraft_version=1.21.4
+          yarn_mappings=1.21.4+build.8
+          loader_version=0.16.9
+          fabric_api_version=0.119.3+1.21.4
+          mod_version=0.4.0
+          group=com.superfpsboost
+          SFB_EOF_1
+          mkdir -p $(dirname settings.gradle)
+          cat > settings.gradle <<'SFB_EOF_2'
+          pluginManagement {
+              repositories {
+                  maven { url = 'https://maven.fabricmc.net/' }
+                  gradlePluginPortal()
+                  mavenCentral()
+              }
+          }
+
+          rootProject.name = 'SUPER-FPS-BOOST'
+          SFB_EOF_2
+          mkdir -p $(dirname src/main/resources/fabric.mod.json)
+          cat > src/main/resources/fabric.mod.json <<'SFB_EOF_3'
+          {
+            "schemaVersion": 1,
+            "id": "superfpsboost",
+            "version": "${version}",
+            "name": "SUPER FPS BOOST",
+            "description": "Low-power performance profile for Minecraft 1.21.4 on Zalith/Android (Helio G88 class): vanilla option tuning, Sodium config tuning and an adaptive render-distance governor.",
+            "authors": ["SUPER FPS BOOST"],
+            "license": "MIT",
+            "environment": "client",
+            "entrypoints": {
+              "client": ["com.superfpsboost.SuperFpsBoostClient"]
+            },
+            "depends": {
+              "fabricloader": ">=0.16.9",
+              "minecraft": "1.21.4",
+              "java": ">=21",
+              "fabric-api": "*"
+            },
+            "recommends": {
+              "sodium": "*"
+            }
+          }
+          SFB_EOF_3
+          mkdir -p $(dirname src/main/java/com/superfpsboost/AdaptiveGovernor.java)
+          cat > src/main/java/com/superfpsboost/AdaptiveGovernor.java <<'SFB_EOF_4'
+          package com.superfpsboost;
+
+          import com.google.gson.JsonObject;
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.world.ClientWorld;
+
+          /**
+           * Keeps the game playable on a thermally limited SoC: samples FPS once per second while in a world, lowers the
+           * render distance one chunk at a time when the average stays under "low_fps", and cautiously raises it back
+           * (never above the user's own value) when there is clear headroom.
+           */
+          final class AdaptiveGovernor {
+              private static final int WARMUP_TICKS = 15 * 20; // ignore chunk-loading spikes after joining a world
+
+              private final boolean enabled;
+              private final int minDistance;
+              private final int lowFps;
+              private final int highFps;
+              private final int lowerCooldownTicks;
+              private final int raiseCooldownTicks;
+              private final int[] window;
+
+              private ClientWorld lastWorld;
+              private int warmup;
+              private int tickInSecond;
+              private int windowFill;
+              private int cooldown;
+              private int highStreak;
+              private int ceiling = -1;
+              private int lastApplied = -1;
+
+              AdaptiveGovernor(JsonObject root) {
+                  JsonObject a = Json.object(root, "adaptive");
+                  this.enabled = Json.bool(a, "enabled", true);
+                  this.minDistance = Json.integer(a, "min_render_distance", 4, 2, 16);
+                  this.lowFps = Json.integer(a, "low_fps", 25, 5, 120);
+                  this.highFps = Math.max(this.lowFps + 10, Json.integer(a, "high_fps", 50, 10, 260));
+                  this.lowerCooldownTicks = Json.integer(a, "lower_cooldown_seconds", 20, 5, 600) * 20;
+                  this.raiseCooldownTicks = Json.integer(a, "raise_cooldown_seconds", 60, 10, 1800) * 20;
+                  this.window = new int[Json.integer(a, "sample_seconds", 5, 3, 30)];
+              }
+
+              void tick(MinecraftClient client) {
+                  if (!enabled) return;
+                  if (client.world == null) {
+                      lastWorld = null;
+                      return;
+                  }
+                  if (client.world != lastWorld) {
+                      lastWorld = client.world;
+                      warmup = WARMUP_TICKS;
+                      tickInSecond = 0;
+                      windowFill = 0;
+                      cooldown = 0;
+                      highStreak = 0;
+                      ceiling = -1;
+                      lastApplied = -1;
+                  }
+                  if (client.isPaused()) return;
+                  if (warmup > 0) {
+                      warmup--;
+                      return;
+                  }
+                  if (cooldown > 0) cooldown--;
+                  if (++tickInSecond < 20) return;
+                  tickInSecond = 0;
+
+                  window[windowFill++] = client.getCurrentFps();
+                  if (windowFill < window.length) return;
+                  windowFill = 0;
+
+                  long sum = 0;
+                  for (int v : window) sum += v;
+                  int average = (int) (sum / window.length);
+
+                  int current = client.options.getViewDistance().getValue();
+                  if (ceiling < 0 || (lastApplied >= 0 && current != lastApplied)) {
+                      ceiling = current; // first sample, or the player changed it manually: respect that value
+                  }
+                  lastApplied = current;
+
+                  if (average < lowFps) {
+                      highStreak = 0;
+                      if (cooldown == 0 && current > minDistance) {
+                          change(client, current - 1, average);
+                          cooldown = lowerCooldownTicks;
+                      }
+                  } else if (average >= highFps && current < ceiling) {
+                      if (++highStreak >= 2 && cooldown == 0) {
+                          change(client, current + 1, average);
+                          cooldown = raiseCooldownTicks;
+                          highStreak = 0;
+                      }
+                  } else {
+                      highStreak = 0;
+                  }
+              }
+
+              private void change(MinecraftClient client, int distance, int average) {
+                  try {
+                      client.options.getViewDistance().setValue(distance);
+                      lastApplied = distance;
+                      SuperFpsBoostClient.LOG.info("Adaptive render distance -> {} chunks (avg {} FPS).", distance, average);
+                  } catch (RuntimeException e) {
+                      SuperFpsBoostClient.LOG.warn("Adaptive change failed: {}", e.toString());
+                  }
+              }
+          }
+          SFB_EOF_4
+          mkdir -p $(dirname src/main/java/com/superfpsboost/ConfigManager.java)
+          cat > src/main/java/com/superfpsboost/ConfigManager.java <<'SFB_EOF_5'
+          package com.superfpsboost;
+
+          import com.google.gson.Gson;
+          import com.google.gson.GsonBuilder;
+          import com.google.gson.JsonObject;
+          import com.google.gson.JsonParser;
+
+          import java.io.IOException;
+          import java.nio.charset.StandardCharsets;
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+          import java.nio.file.StandardCopyOption;
+
+          /** Creates, migrates and loads config/superfpsboost.json. Never overwrites a file it cannot parse. */
+          final class ConfigManager {
+              static final int CURRENT_VERSION = 4;
+
+              static final String DEFAULT_CONFIG = """
+                      {
+                        "version": 4,
+                        "profile": "helio_g88",
+                        "apply_on_startup": true,
+                        "settings": {
+                          "manage_render_distance": true,
+                          "render_distance_chunks": 6,
+                          "manage_simulation_distance": true,
+                          "simulation_distance_chunks": 5,
+                          "manage_particles": true,
+                          "particles": "decreased",
+                          "disable_clouds": true,
+                          "manage_entity_distance": true,
+                          "entity_distance_percent": 75,
+                          "manage_graphics_mode": true,
+                          "graphics_mode": "fast",
+                          "manage_biome_blend": true,
+                          "biome_blend_radius": 1,
+                          "manage_entity_shadows": true,
+                          "entity_shadows": false,
+                          "manage_max_fps": true,
+                          "max_fps": 60
+                        },
+                        "adaptive": {
+                          "enabled": true,
+                          "min_render_distance": 4,
+                          "low_fps": 25,
+                          "high_fps": 50,
+                          "sample_seconds": 5,
+                          "lower_cooldown_seconds": 20,
+                          "raise_cooldown_seconds": 60
+                        },
+                        "sodium": {
+                          "tune_sodium_config": true,
+                          "chunk_builder_threads": 2,
+                          "fast_leaves": true,
+                          "fast_weather": true,
+                          "disable_no_error_context": true,
+                          "entity_culling": true,
+                          "fog_occlusion": true,
+                          "block_face_culling": true,
+                          "animate_only_visible_textures": true
+                        }
+                      }
+                      """;
+
+              private static final Gson PRETTY = new GsonBuilder().setPrettyPrinting().create();
+
+              private final Path file;
+
+              ConfigManager(Path file) {
+                  this.file = file;
+              }
+
+              /** Always returns a usable config object (defaults in memory if the file is unreadable). */
+              JsonObject loadOrCreate() {
+                  JsonObject defaults = JsonParser.parseString(DEFAULT_CONFIG).getAsJsonObject();
+                  try {
+                      Path parent = file.getParent();
+                      if (parent != null) Files.createDirectories(parent);
+                      if (Files.notExists(file)) {
+                          Files.writeString(file, DEFAULT_CONFIG, StandardCharsets.UTF_8);
+                          SuperFpsBoostClient.LOG.info("Default Helio G88 profile created: {}", file);
+                          return defaults;
+                      }
+                  } catch (IOException | RuntimeException e) {
+                      SuperFpsBoostClient.LOG.warn("Could not prepare config, using defaults: {}", e.toString());
+                      return defaults;
+                  }
+
+                  JsonObject root;
+                  try {
+                      root = JsonParser.parseString(Files.readString(file, StandardCharsets.UTF_8)).getAsJsonObject();
+                  } catch (IOException | RuntimeException e) {
+                      SuperFpsBoostClient.LOG.warn("Config is not valid JSON ({}). Using defaults in memory; "
+                              + "the file was left untouched.", e.toString());
+                      return defaults;
+                  }
+
+                  int version = Json.integer(root, "version", 1, 0, Integer.MAX_VALUE);
+                  if (version >= CURRENT_VERSION) {
+                      return root; // current or newer: preserve exactly what the user wrote
+                  }
+
+                  try {
+                      Files.copy(file, file.resolveSibling(file.getFileName() + ".bak"), StandardCopyOption.REPLACE_EXISTING);
+                      if (version < 3) {
+                          // 0.3.1 wrote a dormant template whose false manage_* flags were not real user choices.
+                          JsonObject settings = Json.object(root, "settings");
+                          for (String flag : new String[]{"manage_render_distance", "manage_simulation_distance",
+                                  "manage_particles", "disable_clouds", "manage_entity_distance"}) {
+                              settings.addProperty(flag, true);
+                          }
+                          root.add("settings", settings);
+                          root.addProperty("apply_on_startup", true);
+                      }
+                      Json.addMissing(root, defaults); // keeps every value the user already set
+                      root.addProperty("version", CURRENT_VERSION);
+                      Files.writeString(file, PRETTY.toJson(root), StandardCharsets.UTF_8);
+                      SuperFpsBoostClient.LOG.info("Config upgraded from version {} to {} (backup: .bak).", version, CURRENT_VERSION);
+                  } catch (IOException | RuntimeException e) {
+                      SuperFpsBoostClient.LOG.warn("Could not upgrade config: {}", e.toString());
+                  }
+                  return root;
+              }
+          }
+          SFB_EOF_5
+          mkdir -p $(dirname src/main/java/com/superfpsboost/Json.java)
+          cat > src/main/java/com/superfpsboost/Json.java <<'SFB_EOF_6'
+          package com.superfpsboost;
+
+          import com.google.gson.JsonElement;
+          import com.google.gson.JsonObject;
+
+          /** Tiny tolerant JSON readers: a wrong type in the config falls back to the default. */
+          final class Json {
+              private Json() {}
+
+              static JsonObject object(JsonObject parent, String key) {
+                  if (parent != null && parent.has(key) && parent.get(key).isJsonObject()) {
+                      return parent.getAsJsonObject(key);
+                  }
+                  return new JsonObject();
+              }
+
+              static boolean bool(JsonObject o, String key, boolean fallback) {
+                  try {
+                      JsonElement e = o == null ? null : o.get(key);
+                      if (e != null && e.isJsonPrimitive()) return e.getAsBoolean();
+                  } catch (RuntimeException ignored) {
+                  }
+                  return fallback;
+              }
+
+              static int integer(JsonObject o, String key, int fallback, int min, int max) {
+                  int value = fallback;
+                  try {
+                      JsonElement e = o == null ? null : o.get(key);
+                      if (e != null && e.isJsonPrimitive()) value = e.getAsInt();
+                  } catch (RuntimeException ignored) {
+                  }
+                  return Math.max(min, Math.min(max, value));
+              }
+
+              static String string(JsonObject o, String key, String fallback) {
+                  try {
+                      JsonElement e = o == null ? null : o.get(key);
+                      if (e != null && e.isJsonPrimitive()) return e.getAsString();
+                  } catch (RuntimeException ignored) {
+                  }
+                  return fallback;
+              }
+
+              /** Copies every key from {@code defaults} that {@code target} does not have yet (recursive). */
+              static void addMissing(JsonObject target, JsonObject defaults) {
+                  for (String key : defaults.keySet()) {
+                      JsonElement def = defaults.get(key);
+                      if (!target.has(key)) {
+                          target.add(key, def.deepCopy());
+                      } else if (def.isJsonObject() && target.get(key).isJsonObject()) {
+                          addMissing(target.getAsJsonObject(key), def.getAsJsonObject());
+                      }
+                  }
+              }
+          }
+          SFB_EOF_6
+          mkdir -p $(dirname src/main/java/com/superfpsboost/OptionsApplier.java)
+          cat > src/main/java/com/superfpsboost/OptionsApplier.java <<'SFB_EOF_7'
+          package com.superfpsboost;
+
+          import com.google.gson.JsonObject;
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.option.CloudRenderMode;
+          import net.minecraft.client.option.GraphicsMode;
+          import net.minecraft.particle.ParticlesMode;
+
+          import java.util.Locale;
+
+          /** Applies the vanilla client options from the profile. Each option is isolated so one failure cannot block the rest. */
+          final class OptionsApplier {
+              private OptionsApplier() {}
+
+              /** @return the render distance the profile asks for, or -1 if it is not managed. */
+              static int apply(MinecraftClient client, JsonObject root) {
+                  JsonObject s = Json.object(root, "settings");
+                  int managedRenderDistance = -1;
+
+                  if (Json.bool(s, "manage_render_distance", false)) {
+                      int v = Json.integer(s, "render_distance_chunks", 6, 2, 16);
+                      if (set("render distance", () -> client.options.getViewDistance().setValue(v))) {
+                          managedRenderDistance = v;
+                      }
+                  }
+                  if (Json.bool(s, "manage_simulation_distance", false)) {
+                      int v = Json.integer(s, "simulation_distance_chunks", 5, 5, 12);
+                      set("simulation distance", () -> client.options.getSimulationDistance().setValue(v));
+                  }
+                  if (Json.bool(s, "manage_particles", false)) {
+                      ParticlesMode mode = switch (Json.string(s, "particles", "decreased").toLowerCase(Locale.ROOT)) {
+                          case "minimal" -> ParticlesMode.MINIMAL;
+                          case "all" -> ParticlesMode.ALL;
+                          default -> ParticlesMode.DECREASED;
+                      };
+                      set("particles", () -> client.options.getParticles().setValue(mode));
+                  }
+                  if (Json.bool(s, "disable_clouds", false)) {
+                      set("clouds", () -> client.options.getCloudRenderMode().setValue(CloudRenderMode.OFF));
+                  }
+                  if (Json.bool(s, "manage_entity_distance", false)) {
+                      int percent = Json.integer(s, "entity_distance_percent", 75, 50, 100);
+     name: Build
+on: workflow_dispatch
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+      - name: Write sources
+        run: |
+          mkdir -p proj && cd proj
+          mkdir -p $(dirname build.gradle)
+          cat > build.gradle <<'SFB_EOF_0'
+          plugins {
+              id 'fabric-loom' version '1.9.2'
+          }
+
+          version = project.mod_version
+          group = project.group
+          base { archivesName = 'SUPER-FPS-BOOST' }
+
+          repositories {
+              maven { url = 'https://maven.fabricmc.net/' }
+              mavenCentral()
+          }
+
+          dependencies {
+              minecraft "com.mojang:minecraft:${project.minecraft_version}"
+              mappings "net.fabricmc:yarn:${project.yarn_mappings}:v2"
+              modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
+              modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
+          }
+
+          java {
+              toolchain { languageVersion = JavaLanguageVersion.of(21) }
+              withSourcesJar()
+          }
+
+
+          processResources {
+              inputs.property "version", project.version
+              filesMatching("fabric.mod.json") {
+                  expand "version": project.version
+              }
+          }
+          SFB_EOF_0
+          mkdir -p $(dirname gradle.properties)
+          cat > gradle.properties <<'SFB_EOF_1'
+          org.gradle.jvmargs=-Xmx2G
+          org.gradle.parallel=true
+
+          minecraft_version=1.21.4
+          yarn_mappings=1.21.4+build.8
+          loader_version=0.16.9
+          fabric_api_version=0.119.3+1.21.4
+          mod_version=0.4.0
+          group=com.superfpsboost
+          SFB_EOF_1
+          mkdir -p $(dirname settings.gradle)
+          cat > settings.gradle <<'SFB_EOF_2'
+          pluginManagement {
+              repositories {
+                  maven { url = 'https://maven.fabricmc.net/' }
+                  gradlePluginPortal()
+                  mavenCentral()
+              }
+          }
+
+          rootProject.name = 'SUPER-FPS-BOOST'
+          SFB_EOF_2
+          mkdir -p $(dirname src/main/resources/fabric.mod.json)
+          cat > src/main/resources/fabric.mod.json <<'SFB_EOF_3'
+          {
+            "schemaVersion": 1,
+            "id": "superfpsboost",
+            "version": "${version}",
+            "name": "SUPER FPS BOOST",
+            "description": "Low-power performance profile for Minecraft 1.21.4 on Zalith/Android (Helio G88 class): vanilla option tuning, Sodium config tuning and an adaptive render-distance governor.",
+            "authors": ["SUPER FPS BOOST"],
+            "license": "MIT",
+            "environment": "client",
+            "entrypoints": {
+              "client": ["com.superfpsboost.SuperFpsBoostClient"]
+            },
+            "depends": {
+              "fabricloader": ">=0.16.9",
+              "minecraft": "1.21.4",
+              "java": ">=21",
+              "fabric-api": "*"
+            },
+            "recommends": {
+              "sodium": "*"
+            }
+          }
+          SFB_EOF_3
+          mkdir -p $(dirname src/main/java/com/superfpsboost/AdaptiveGovernor.java)
+          cat > src/main/java/com/superfpsboost/AdaptiveGovernor.java <<'SFB_EOF_4'
+          package com.superfpsboost;
+
+          import com.google.gson.JsonObject;
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.world.ClientWorld;
+
+          /**
+           * Keeps the game playable on a thermally limited SoC: samples FPS once per second while in a world, lowers the
+           * render distance one chunk at a time when the average stays under "low_fps", and cautiously raises it back
+           * (never above the user's own value) when there is clear headroom.
+           */
+          final class AdaptiveGovernor {
+              private static final int WARMUP_TICKS = 15 * 20; // ignore chunk-loading spikes after joining a world
+
+              private final boolean enabled;
+              private final int minDistance;
+              private final int lowFps;
+              private final int highFps;
+              private final int lowerCooldownTicks;
+              private final int raiseCooldownTicks;
+              private final int[] window;
+
+              private ClientWorld lastWorld;
+              private int warmup;
+              private int tickInSecond;
+              private int windowFill;
+              private int cooldown;
+              private int highStreak;
+              private int ceiling = -1;
+              private int lastApplied = -1;
+
+              AdaptiveGovernor(JsonObject root) {
+                  JsonObject a = Json.object(root, "adaptive");
+                  this.enabled = Json.bool(a, "enabled", true);
+                  this.minDistance = Json.integer(a, "min_render_distance", 4, 2, 16);
+                  this.lowFps = Json.integer(a, "low_fps", 25, 5, 120);
+                  this.highFps = Math.max(this.lowFps + 10, Json.integer(a, "high_fps", 50, 10, 260));
+                  this.lowerCooldownTicks = Json.integer(a, "lower_cooldown_seconds", 20, 5, 600) * 20;
+                  this.raiseCooldownTicks = Json.integer(a, "raise_cooldown_seconds", 60, 10, 1800) * 20;
+                  this.window = new int[Json.integer(a, "sample_seconds", 5, 3, 30)];
+              }
+
+              void tick(MinecraftClient client) {
+                  if (!enabled) return;
+                  if (client.world == null) {
+                      lastWorld = null;
+                      return;
+                  }
+                  if (client.world != lastWorld) {
+                      lastWorld = client.world;
+                      warmup = WARMUP_TICKS;
+                      tickInSecond = 0;
+                      windowFill = 0;
+                      cooldown = 0;
+                      highStreak = 0;
+                      ceiling = -1;
+                      lastApplied = -1;
+                  }
+                  if (client.isPaused()) return;
+                  if (warmup > 0) {
+                      warmup--;
+                      return;
+                  }
+                  if (cooldown > 0) cooldown--;
+                  if (++tickInSecond < 20) return;
+                  tickInSecond = 0;
+
+                  window[windowFill++] = client.getCurrentFps();
+                  if (windowFill < window.length) return;
+                  windowFill = 0;
+
+                  long sum = 0;
+                  for (int v : window) sum += v;
+                  int average = (int) (sum / window.length);
+
+                  int current = client.options.getViewDistance().getValue();
+                  if (ceiling < 0 || (lastApplied >= 0 && current != lastApplied)) {
+                      ceiling = current; // first sample, or the player changed it manually: respect that value
+                  }
+                  lastApplied = current;
+
+                  if (average < lowFps) {
+                      highStreak = 0;
+                      if (cooldown == 0 && current > minDistance) {
+                          change(client, current - 1, average);
+                          cooldown = lowerCooldownTicks;
+                      }
+                  } else if (average >= highFps && current < ceiling) {
+                      if (++highStreak >= 2 && cooldown == 0) {
+                          change(client, current + 1, average);
+                          cooldown = raiseCooldownTicks;
+                          highStreak = 0;
+                      }
+                  } else {
+                      highStreak = 0;
+                  }
+              }
+
+              private void change(MinecraftClient client, int distance, int average) {
+                  try {
+                      client.options.getViewDistance().setValue(distance);
+                      lastApplied = distance;
+                      SuperFpsBoostClient.LOG.info("Adaptive render distance -> {} chunks (avg {} FPS).", distance, average);
+                  } catch (RuntimeException e) {
+                      SuperFpsBoostClient.LOG.warn("Adaptive change failed: {}", e.toString());
+                  }
+              }
+          }
+          SFB_EOF_4
+          mkdir -p $(dirname src/main/java/com/superfpsboost/ConfigManager.java)
+          cat > src/main/java/com/superfpsboost/ConfigManager.java <<'SFB_EOF_5'
+          package com.superfpsboost;
+
+          import com.google.gson.Gson;
+          import com.google.gson.GsonBuilder;
+          import com.google.gson.JsonObject;
+          import com.google.gson.JsonParser;
+
+          import java.io.IOException;
+          import java.nio.charset.StandardCharsets;
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+          import java.nio.file.StandardCopyOption;
+
+          /** Creates, migrates and loads config/superfpsboost.json. Never overwrites a file it cannot parse. */
+          final class ConfigManager {
+              static final int CURRENT_VERSION = 4;
+
+              static final String DEFAULT_CONFIG = """
+                      {
+                        "version": 4,
+                        "profile": "helio_g88",
+                        "apply_on_startup": true,
+                        "settings": {
+                          "manage_render_distance": true,
+                          "render_distance_chunks": 6,
+                          "manage_simulation_distance": true,
+                          "simulation_distance_chunks": 5,
+                          "manage_particles": true,
+                          "particles": "decreased",
+                          "disable_clouds": true,
+                          "manage_entity_distance": true,
+                          "entity_distance_percent": 75,
+                          "manage_graphics_mode": true,
+                          "graphics_mode": "fast",
+                          "manage_biome_blend": true,
+                          "biome_blend_radius": 1,
+                          "manage_entity_shadows": true,
+                          "entity_shadows": false,
+                          "manage_max_fps": true,
+                          "max_fps": 60
+                        },
+                        "adaptive": {
+                          "enabled": true,
+                          "min_render_distance": 4,
+                          "low_fps": 25,
+                          "high_fps": 50,
+                          "sample_seconds": 5,
+                          "lower_cooldown_seconds": 20,
+                          "raise_cooldown_seconds": 60
+                        },
+                        "sodium": {
+                          "tune_sodium_config": true,
+                          "chunk_builder_threads": 2,
+                          "fast_leaves": true,
+                          "fast_weather": true,
+                          "disable_no_error_context": true,
+                          "entity_culling": true,
+                          "fog_occlusion": true,
+                          "block_face_culling": true,
+                          "animate_only_visible_textures": true
+                        }
+                      }
+                      """;
+
+              private static final Gson PRETTY = new GsonBuilder().setPrettyPrinting().create();
+
+              private final Path file;
+
+              ConfigManager(Path file) {
+                  this.file = file;
+              }
+
+              /** Always returns a usable config object (defaults in memory if the file is unreadable). */
+              JsonObject loadOrCreate() {
+                  JsonObject defaults = JsonParser.parseString(DEFAULT_CONFIG).getAsJsonObject();
+                  try {
+                      Path parent = file.getParent();
+                      if (parent != null) Files.createDirectories(parent);
+                      if (Files.notExists(file)) {
+                          Files.writeString(file, DEFAULT_CONFIG, StandardCharsets.UTF_8);
+                          SuperFpsBoostClient.LOG.info("Default Helio G88 profile created: {}", file);
+                          return defaults;
+                      }
+                  } catch (IOException | RuntimeException e) {
+                      SuperFpsBoostClient.LOG.warn("Could not prepare config, using defaults: {}", e.toString());
+                      return defaults;
+                  }
+
+                  JsonObject root;
+                  try {
+                      root = JsonParser.parseString(Files.readString(file, StandardCharsets.UTF_8)).getAsJsonObject();
+                  } catch (IOException | RuntimeException e) {
+                      SuperFpsBoostClient.LOG.warn("Config is not valid JSON ({}). Using defaults in memory; "
+                              + "the file was left untouched.", e.toString());
+                      return defaults;
+                  }
+
+                  int version = Json.integer(root, "version", 1, 0, Integer.MAX_VALUE);
+                  if (version >= CURRENT_VERSION) {
+                      return root; // current or newer: preserve exactly what the user wrote
+                  }
+
+                  try {
+                      Files.copy(file, file.resolveSibling(file.getFileName() + ".bak"), StandardCopyOption.REPLACE_EXISTING);
+                      if (version < 3) {
+                          // 0.3.1 wrote a dormant template whose false manage_* flags were not real user choices.
+                          JsonObject settings = Json.object(root, "settings");
+                          for (String flag : new String[]{"manage_render_distance", "manage_simulation_distance",
+                                  "manage_particles", "disable_clouds", "manage_entity_distance"}) {
+                              settings.addProperty(flag, true);
+                          }
+                          root.add("settings", settings);
+                          root.addProperty("apply_on_startup", true);
+                      }
+                      Json.addMissing(root, defaults); // keeps every value the user already set
+                      root.addProperty("version", CURRENT_VERSION);
+                      Files.writeString(file, PRETTY.toJson(root), StandardCharsets.UTF_8);
+                      SuperFpsBoostClient.LOG.info("Config upgraded from version {} to {} (backup: .bak).", version, CURRENT_VERSION);
+                  } catch (IOException | RuntimeException e) {
+                      SuperFpsBoostClient.LOG.warn("Could not upgrade config: {}", e.toString());
+                  }
+                  return root;
+              }
+          }
+          SFB_EOF_5
+          mkdir -p $(dirname src/main/java/com/superfpsboost/Json.java)
+          cat > src/main/java/com/superfpsboost/Json.java <<'SFB_EOF_6'
+          package com.superfpsboost;
+
+          import com.google.gson.JsonElement;
+          import com.google.gson.JsonObject;
+
+          /** Tiny tolerant JSON readers: a wrong type in the config falls back to the default. */
+          final class Json {
+              private Json() {}
+
+              static JsonObject object(JsonObject parent, String key) {
+                  if (parent != null && parent.has(key) && parent.get(key).isJsonObject()) {
+                      return parent.getAsJsonObject(key);
+                  }
+                  return new JsonObject();
+              }
+
+              static boolean bool(JsonObject o, String key, boolean fallback) {
+                  try {
+                      JsonElement e = o == null ? null : o.get(key);
+                      if (e != null && e.isJsonPrimitive()) return e.getAsBoolean();
+                  } catch (RuntimeException ignored) {
+                  }
+                  return fallback;
+              }
+
+              static int integer(JsonObject o, String key, int fallback, int min, int max) {
+                  int value = fallback;
+                  try {
+                      JsonElement e = o == null ? null : o.get(key);
+                      if (e != null && e.isJsonPrimitive()) value = e.getAsInt();
+                  } catch (RuntimeException ignored) {
+                  }
+                  return Math.max(min, Math.min(max, value));
+              }
+
+              static String string(JsonObject o, String key, String fallback) {
+                  try {
+                      JsonElement e = o == null ? null : o.get(key);
+                      if (e != null && e.isJsonPrimitive()) return e.getAsString();
+                  } catch (RuntimeException ignored) {
+                  }
+                  return fallback;
+              }
+
+              /** Copies every key from {@code defaults} that {@code target} does not have yet (recursive). */
+              static void addMissing(JsonObject target, JsonObject defaults) {
+                  for (String key : defaults.keySet()) {
+                      JsonElement def = defaults.get(key);
+                      if (!target.has(key)) {
+                          target.add(key, def.deepCopy());
+                      } else if (def.isJsonObject() && target.get(key).isJsonObject()) {
+                          addMissing(target.getAsJsonObject(key), def.getAsJsonObject());
+                      }
+                  }
+              }
+          }
+          SFB_EOF_6
+          mkdir -p $(dirname src/main/java/com/superfpsboost/OptionsApplier.java)
+          cat > src/main/java/com/superfpsboost/OptionsApplier.java <<'SFB_EOF_7'
+          package com.superfpsboost;
+
+          import com.google.gson.JsonObject;
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.option.CloudRenderMode;
+          import net.minecraft.client.option.GraphicsMode;
+          import net.minecraft.particle.ParticlesMode;
+
+          import java.util.Locale;
+
+          /** Applies the vanilla client options from the profile. Each option is isolated so one failure cannot block the rest. */
+          final class OptionsApplier {
+              private OptionsApplier() {}
+
+              /** @return the render distance the profile asks for, or -1 if it is not managed. */
+              static int apply(MinecraftClient client, JsonObject root) {
+                  JsonObject s = Json.object(root, "settings");
+                  int managedRenderDistance = -1;
+
+                  if (Json.bool(s, "manage_render_distance", false)) {
+                      int v = Json.integer(s, "render_distance_chunks", 6, 2, 16);
+                      if (set("render distance", () -> client.options.getViewDistance().setValue(v))) {
+                          managedRenderDistance = v;
+                      }
+                  }
+                  if (Json.bool(s, "manage_simulation_distance", false)) {
+                      int v = Json.integer(s, "simulation_distance_chunks", 5, 5, 12);
+                      set("simulation distance", () -> client.options.getSimulationDistance().setValue(v));
+                  }
+                  if (Json.bool(s, "manage_particles", false)) {
+                      ParticlesMode mode = switch (Json.string(s, "particles", "decreased").toLowerCase(Locale.ROOT)) {
+                          case "minimal" -> ParticlesMode.MINIMAL;
+                          case "all" -> ParticlesMode.ALL;
+                          default -> ParticlesMode.DECREASED;
+                      };
+                      set("particles", () -> client.options.getParticles().setValue(mode));
+                  }
+                  if (Json.bool(s, "disable_clouds", false)) {
+                      set("clouds", () -> client.options.getCloudRenderMode().setValue(CloudRenderMode.OFF));
+                  }
+                  if (Json.bool(s, "manage_entity_distance", false)) {
+                      int percent = Json.integer(s, "entity_distance_percent", 75, 50, 100);
+     
