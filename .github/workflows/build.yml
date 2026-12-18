@@ -11,432 +11,146 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.11.1'
-      - name: Write sources
+      - name: Unpack sources
         run: |
-          mkdir -p proj && cd proj
-          mkdir -p $(dirname build.gradle)
-          cat > build.gradle <<'SFB_EOF_0'
-          plugins {
-              id 'fabric-loom' version '1.9.2'
-          }
-
-          version = project.mod_version
-          group = project.group
-          base { archivesName = 'SUPER-FPS-BOOST' }
-
-          repositories {
-              maven { url = 'https://maven.fabricmc.net/' }
-              mavenCentral()
-          }
-
-          dependencies {
-              minecraft "com.mojang:minecraft:${project.minecraft_version}"
-              mappings "net.fabricmc:yarn:${project.yarn_mappings}:v2"
-              modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
-              modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
-          }
-
-          java {
-              toolchain { languageVersion = JavaLanguageVersion.of(21) }
-              withSourcesJar()
-          }
-
-
-          processResources {
-              inputs.property "version", project.version
-              filesMatching("fabric.mod.json") {
-                  expand "version": project.version
-              }
-          }
-          SFB_EOF_0
-          mkdir -p $(dirname gradle.properties)
-          cat > gradle.properties <<'SFB_EOF_1'
-          org.gradle.jvmargs=-Xmx2G
-          org.gradle.parallel=true
-
-          minecraft_version=1.21.4
-          yarn_mappings=1.21.4+build.8
-          loader_version=0.16.9
-          fabric_api_version=0.119.3+1.21.4
-          mod_version=0.4.0
-          group=com.superfpsboost
-          SFB_EOF_1
-          mkdir -p $(dirname settings.gradle)
-          cat > settings.gradle <<'SFB_EOF_2'
-          pluginManagement {
-              repositories {
-                  maven { url = 'https://maven.fabricmc.net/' }
-                  gradlePluginPortal()
-                  mavenCentral()
-              }
-          }
-
-          rootProject.name = 'SUPER-FPS-BOOST'
-          SFB_EOF_2
-          mkdir -p $(dirname src/main/resources/fabric.mod.json)
-          cat > src/main/resources/fabric.mod.json <<'SFB_EOF_3'
-          {
-            "schemaVersion": 1,
-            "id": "superfpsboost",
-            "version": "${version}",
-            "name": "SUPER FPS BOOST",
-            "description": "Low-power performance profile for Minecraft 1.21.4 on Zalith/Android (Helio G88 class): vanilla option tuning, Sodium config tuning and an adaptive render-distance governor.",
-            "authors": ["SUPER FPS BOOST"],
-            "license": "MIT",
-            "environment": "client",
-            "entrypoints": {
-              "client": ["com.superfpsboost.SuperFpsBoostClient"]
-            },
-            "depends": {
-              "fabricloader": ">=0.16.9",
-              "minecraft": "1.21.4",
-              "java": ">=21",
-              "fabric-api": "*"
-            },
-            "recommends": {
-              "sodium": "*"
-            }
-          }
-          SFB_EOF_3
-          mkdir -p $(dirname src/main/java/com/superfpsboost/AdaptiveGovernor.java)
-          cat > src/main/java/com/superfpsboost/AdaptiveGovernor.java <<'SFB_EOF_4'
-          package com.superfpsboost;
-
-          import com.google.gson.JsonObject;
-          import net.minecraft.client.MinecraftClient;
-          import net.minecraft.client.world.ClientWorld;
-
-          /**
-           * Keeps the game playable on a thermally limited SoC: samples FPS once per second while in a world, lowers the
-           * render distance one chunk at a time when the average stays under "low_fps", and cautiously raises it back
-           * (never above the user's own value) when there is clear headroom.
-           */
-          final class AdaptiveGovernor {
-              private static final int WARMUP_TICKS = 15 * 20; // ignore chunk-loading spikes after joining a world
-
-              private final boolean enabled;
-              private final int minDistance;
-              private final int lowFps;
-              private final int highFps;
-              private final int lowerCooldownTicks;
-              private final int raiseCooldownTicks;
-              private final int[] window;
-
-              private ClientWorld lastWorld;
-              private int warmup;
-              private int tickInSecond;
-              private int windowFill;
-              private int cooldown;
-              private int highStreak;
-              private int ceiling = -1;
-              private int lastApplied = -1;
-
-              AdaptiveGovernor(JsonObject root) {
-                  JsonObject a = Json.object(root, "adaptive");
-                  this.enabled = Json.bool(a, "enabled", true);
-                  this.minDistance = Json.integer(a, "min_render_distance", 4, 2, 16);
-                  this.lowFps = Json.integer(a, "low_fps", 25, 5, 120);
-                  this.highFps = Math.max(this.lowFps + 10, Json.integer(a, "high_fps", 50, 10, 260));
-                  this.lowerCooldownTicks = Json.integer(a, "lower_cooldown_seconds", 20, 5, 600) * 20;
-                  this.raiseCooldownTicks = Json.integer(a, "raise_cooldown_seconds", 60, 10, 1800) * 20;
-                  this.window = new int[Json.integer(a, "sample_seconds", 5, 3, 30)];
-              }
-
-              void tick(MinecraftClient client) {
-                  if (!enabled) return;
-                  if (client.world == null) {
-                      lastWorld = null;
-                      return;
-                  }
-                  if (client.world != lastWorld) {
-                      lastWorld = client.world;
-                      warmup = WARMUP_TICKS;
-                      tickInSecond = 0;
-                      windowFill = 0;
-                      cooldown = 0;
-                      highStreak = 0;
-                      ceiling = -1;
-                      lastApplied = -1;
-                  }
-                  if (client.isPaused()) return;
-                  if (warmup > 0) {
-                      warmup--;
-                      return;
-                  }
-                  if (cooldown > 0) cooldown--;
-                  if (++tickInSecond < 20) return;
-                  tickInSecond = 0;
-
-                  window[windowFill++] = client.getCurrentFps();
-                  if (windowFill < window.length) return;
-                  windowFill = 0;
-
-                  long sum = 0;
-                  for (int v : window) sum += v;
-                  int average = (int) (sum / window.length);
-
-                  int current = client.options.getViewDistance().getValue();
-                  if (ceiling < 0 || (lastApplied >= 0 && current != lastApplied)) {
-                      ceiling = current; // first sample, or the player changed it manually: respect that value
-                  }
-                  lastApplied = current;
-
-                  if (average < lowFps) {
-                      highStreak = 0;
-                      if (cooldown == 0 && current > minDistance) {
-                          change(client, current - 1, average);
-                          cooldown = lowerCooldownTicks;
-                      }
-                  } else if (average >= highFps && current < ceiling) {
-                      if (++highStreak >= 2 && cooldown == 0) {
-                          change(client, current + 1, average);
-                          cooldown = raiseCooldownTicks;
-                          highStreak = 0;
-                      }
-                  } else {
-                      highStreak = 0;
-                  }
-              }
-
-              private void change(MinecraftClient client, int distance, int average) {
-                  try {
-                      client.options.getViewDistance().setValue(distance);
-                      lastApplied = distance;
-                      SuperFpsBoostClient.LOG.info("Adaptive render distance -> {} chunks (avg {} FPS).", distance, average);
-                  } catch (RuntimeException e) {
-                      SuperFpsBoostClient.LOG.warn("Adaptive change failed: {}", e.toString());
-                  }
-              }
-          }
-          SFB_EOF_4
-          mkdir -p $(dirname src/main/java/com/superfpsboost/ConfigManager.java)
-          cat > src/main/java/com/superfpsboost/ConfigManager.java <<'SFB_EOF_5'
-          package com.superfpsboost;
-
-          import com.google.gson.Gson;
-          import com.google.gson.GsonBuilder;
-          import com.google.gson.JsonObject;
-          import com.google.gson.JsonParser;
-
-          import java.io.IOException;
-          import java.nio.charset.StandardCharsets;
-          import java.nio.file.Files;
-          import java.nio.file.Path;
-          import java.nio.file.StandardCopyOption;
-
-          /** Creates, migrates and loads config/superfpsboost.json. Never overwrites a file it cannot parse. */
-          final class ConfigManager {
-              static final int CURRENT_VERSION = 4;
-
-              static final String DEFAULT_CONFIG = """
-                      {
-                        "version": 4,
-                        "profile": "helio_g88",
-                        "apply_on_startup": true,
-                        "settings": {
-                          "manage_render_distance": true,
-                          "render_distance_chunks": 6,
-                          "manage_simulation_distance": true,
-                          "simulation_distance_chunks": 5,
-                          "manage_particles": true,
-                          "particles": "decreased",
-                          "disable_clouds": true,
-                          "manage_entity_distance": true,
-                          "entity_distance_percent": 75,
-                          "manage_graphics_mode": true,
-                          "graphics_mode": "fast",
-                          "manage_biome_blend": true,
-                          "biome_blend_radius": 1,
-                          "manage_entity_shadows": true,
-                          "entity_shadows": false,
-                          "manage_max_fps": true,
-                          "max_fps": 60
-                        },
-                        "adaptive": {
-                          "enabled": true,
-                          "min_render_distance": 4,
-                          "low_fps": 25,
-                          "high_fps": 50,
-                          "sample_seconds": 5,
-                          "lower_cooldown_seconds": 20,
-                          "raise_cooldown_seconds": 60
-                        },
-                        "sodium": {
-                          "tune_sodium_config": true,
-                          "chunk_builder_threads": 2,
-                          "fast_leaves": true,
-                          "fast_weather": true,
-                          "disable_no_error_context": true,
-                          "entity_culling": true,
-                          "fog_occlusion": true,
-                          "block_face_culling": true,
-                          "animate_only_visible_textures": true
-                        }
-                      }
-                      """;
-
-              private static final Gson PRETTY = new GsonBuilder().setPrettyPrinting().create();
-
-              private final Path file;
-
-              ConfigManager(Path file) {
-                  this.file = file;
-              }
-
-              /** Always returns a usable config object (defaults in memory if the file is unreadable). */
-              JsonObject loadOrCreate() {
-                  JsonObject defaults = JsonParser.parseString(DEFAULT_CONFIG).getAsJsonObject();
-                  try {
-                      Path parent = file.getParent();
-                      if (parent != null) Files.createDirectories(parent);
-                      if (Files.notExists(file)) {
-                          Files.writeString(file, DEFAULT_CONFIG, StandardCharsets.UTF_8);
-                          SuperFpsBoostClient.LOG.info("Default Helio G88 profile created: {}", file);
-                          return defaults;
-                      }
-                  } catch (IOException | RuntimeException e) {
-                      SuperFpsBoostClient.LOG.warn("Could not prepare config, using defaults: {}", e.toString());
-                      return defaults;
-                  }
-
-                  JsonObject root;
-                  try {
-                      root = JsonParser.parseString(Files.readString(file, StandardCharsets.UTF_8)).getAsJsonObject();
-                  } catch (IOException | RuntimeException e) {
-                      SuperFpsBoostClient.LOG.warn("Config is not valid JSON ({}). Using defaults in memory; "
-                              + "the file was left untouched.", e.toString());
-                      return defaults;
-                  }
-
-                  int version = Json.integer(root, "version", 1, 0, Integer.MAX_VALUE);
-                  if (version >= CURRENT_VERSION) {
-                      return root; // current or newer: preserve exactly what the user wrote
-                  }
-
-                  try {
-                      Files.copy(file, file.resolveSibling(file.getFileName() + ".bak"), StandardCopyOption.REPLACE_EXISTING);
-                      if (version < 3) {
-                          // 0.3.1 wrote a dormant template whose false manage_* flags were not real user choices.
-                          JsonObject settings = Json.object(root, "settings");
-                          for (String flag : new String[]{"manage_render_distance", "manage_simulation_distance",
-                                  "manage_particles", "disable_clouds", "manage_entity_distance"}) {
-                              settings.addProperty(flag, true);
-                          }
-                          root.add("settings", settings);
-                          root.addProperty("apply_on_startup", true);
-                      }
-                      Json.addMissing(root, defaults); // keeps every value the user already set
-                      root.addProperty("version", CURRENT_VERSION);
-                      Files.writeString(file, PRETTY.toJson(root), StandardCharsets.UTF_8);
-                      SuperFpsBoostClient.LOG.info("Config upgraded from version {} to {} (backup: .bak).", version, CURRENT_VERSION);
-                  } catch (IOException | RuntimeException e) {
-                      SuperFpsBoostClient.LOG.warn("Could not upgrade config: {}", e.toString());
-                  }
-                  return root;
-              }
-          }
-          SFB_EOF_5
-          mkdir -p $(dirname src/main/java/com/superfpsboost/Json.java)
-          cat > src/main/java/com/superfpsboost/Json.java <<'SFB_EOF_6'
-          package com.superfpsboost;
-
-          import com.google.gson.JsonElement;
-          import com.google.gson.JsonObject;
-
-          /** Tiny tolerant JSON readers: a wrong type in the config falls back to the default. */
-          final class Json {
-              private Json() {}
-
-              static JsonObject object(JsonObject parent, String key) {
-                  if (parent != null && parent.has(key) && parent.get(key).isJsonObject()) {
-                      return parent.getAsJsonObject(key);
-                  }
-                  return new JsonObject();
-              }
-
-              static boolean bool(JsonObject o, String key, boolean fallback) {
-                  try {
-                      JsonElement e = o == null ? null : o.get(key);
-                      if (e != null && e.isJsonPrimitive()) return e.getAsBoolean();
-                  } catch (RuntimeException ignored) {
-                  }
-                  return fallback;
-              }
-
-              static int integer(JsonObject o, String key, int fallback, int min, int max) {
-                  int value = fallback;
-                  try {
-                      JsonElement e = o == null ? null : o.get(key);
-                      if (e != null && e.isJsonPrimitive()) value = e.getAsInt();
-                  } catch (RuntimeException ignored) {
-                  }
-                  return Math.max(min, Math.min(max, value));
-              }
-
-              static String string(JsonObject o, String key, String fallback) {
-                  try {
-                      JsonElement e = o == null ? null : o.get(key);
-                      if (e != null && e.isJsonPrimitive()) return e.getAsString();
-                  } catch (RuntimeException ignored) {
-                  }
-                  return fallback;
-              }
-
-              /** Copies every key from {@code defaults} that {@code target} does not have yet (recursive). */
-              static void addMissing(JsonObject target, JsonObject defaults) {
-                  for (String key : defaults.keySet()) {
-                      JsonElement def = defaults.get(key);
-                      if (!target.has(key)) {
-                          target.add(key, def.deepCopy());
-                      } else if (def.isJsonObject() && target.get(key).isJsonObject()) {
-                          addMissing(target.getAsJsonObject(key), def.getAsJsonObject());
-                      }
-                  }
-              }
-          }
-          SFB_EOF_6
-          mkdir -p $(dirname src/main/java/com/superfpsboost/OptionsApplier.java)
-          cat > src/main/java/com/superfpsboost/OptionsApplier.java <<'SFB_EOF_7'
-          package com.superfpsboost;
-
-          import com.google.gson.JsonObject;
-          import net.minecraft.client.MinecraftClient;
-          import net.minecraft.client.option.CloudRenderMode;
-          import net.minecraft.client.option.GraphicsMode;
-          import net.minecraft.particle.ParticlesMode;
-
-          import java.util.Locale;
-
-          /** Applies the vanilla client options from the profile. Each option is isolated so one failure cannot block the rest. */
-          final class OptionsApplier {
-              private OptionsApplier() {}
-
-              /** @return the render distance the profile asks for, or -1 if it is not managed. */
-              static int apply(MinecraftClient client, JsonObject root) {
-                  JsonObject s = Json.object(root, "settings");
-                  int managedRenderDistance = -1;
-
-                  if (Json.bool(s, "manage_render_distance", false)) {
-                      int v = Json.integer(s, "render_distance_chunks", 6, 2, 16);
-                      if (set("render distance", () -> client.options.getViewDistance().setValue(v))) {
-                          managedRenderDistance = v;
-                      }
-                  }
-                  if (Json.bool(s, "manage_simulation_distance", false)) {
-                      int v = Json.integer(s, "simulation_distance_chunks", 5, 5, 12);
-                      set("simulation distance", () -> client.options.getSimulationDistance().setValue(v));
-                  }
-                  if (Json.bool(s, "manage_particles", false)) {
-                      ParticlesMode mode = switch (Json.string(s, "particles", "decreased").toLowerCase(Locale.ROOT)) {
-                          case "minimal" -> ParticlesMode.MINIMAL;
-                          case "all" -> ParticlesMode.ALL;
-                          default -> ParticlesMode.DECREASED;
-                      };
-                      set("particles", () -> client.options.getParticles().setValue(mode));
-                  }
-                  if (Json.bool(s, "disable_clouds", false)) {
-                      set("clouds", () -> client.options.getCloudRenderMode().setValue(CloudRenderMode.OFF));
-                  }
-                  if (Json.bool(s, "manage_entity_distance", false)) {
-                      int percent = Json.integer(s, "entity_distance_percent", 75, 50, 100);
-     
+          mkdir proj
+          base64 -d <<'B64END' | tar -xJ -C proj
+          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
+          B64END
+      - run: gradle --no-daemon clean build
+        working-directory: proj
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SUPER-FPS-BOOST-0.4.0
+          path: proj/build/libs/SUPER-FPS-BOOST-0.4.0.jar
+          if-no-files-found: error
+          
